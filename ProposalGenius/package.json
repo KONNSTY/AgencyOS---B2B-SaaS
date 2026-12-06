@@ -32,6 +32,6 @@
   },
   "overrides": {
     "proxy-addr": "2.0.8",
-    "websocket-driver": "0.8.1"
+    "websocket-driver": "0.8.3"
   }
 }
