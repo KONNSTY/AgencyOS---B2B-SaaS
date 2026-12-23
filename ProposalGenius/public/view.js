@@ -458,7 +458,7 @@ function renderProposal(p, branding = null) {
 
             const footerLeft = document.getElementById('footerBrandLeft');
             if (footerLeft) {
-                footerLeft.innerHTML = `&copy; ${new Date().getFullYear()} ${agencyName} • Alle Rechte vorbehalten.`;
+                footerLeft.textContent = `© ${new Date().getFullYear()} ${agencyName} • Alle Rechte vorbehalten.`;
             }
 
             const viralBanner = document.getElementById('viralGrowthBanner');

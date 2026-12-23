@@ -12,16 +12,20 @@ require('dotenv').config();
 const express = require('express');
 const path = require('path');
 const cors = require('cors');
-const rateLimit = require('express-rate-limit');
+const { rateLimit } = require('express-rate-limit');
 const helmet = require('helmet');
 const crypto = require('crypto');
-const admin = require('firebase-admin');
+const { initializeApp, getApps, cert } = require('firebase-admin/app');
+const { getAuth } = require('firebase-admin/auth');
+const { getFirestore, Timestamp, FieldValue } = require('firebase-admin/firestore');
+const { getStorage } = require('firebase-admin/storage');
+const { COLLECTION: PRIVATE_DOCUMENTS, DOCUMENT_TYPES: FREE_DOCUMENT_TYPES, validType, sanitizeDocument, documentSnapshot, usedType: usedFreeDocumentType, commitGeneration, readPrivateDocument } = require('./privateDocuments');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { doubleVerificationMiddleware, PPP_TIERS } = require('./locationVerification');
 const { sendEmail, sendPaymentFailedEmail, sendAccountDeletedEmail, sendFollowUpEmail, sendProposalSignedConfirmation, sendWelcomeEmail, sendSubscriptionConfirmedEmail } = require('./emailService');
 const { startCronEngine, triggerSingleProposalFollowUp } = require('./cronService');
-const dns = require('dns').promises;
-const net = require('net');
+const { validateOutboundUrl, sendWebhook } = require('./outboundWebhook');
+const { isAgencySubscription, linkedSubscription, invoiceSubscriptionId } = require('./billingScope');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -72,20 +76,20 @@ try {
     }
 
     if (serviceAccount) {
-        admin.initializeApp({
-            credential: admin.credential.cert(serviceAccount)
+        initializeApp({
+            credential: cert(serviceAccount)
         });
         console.log(`🔒 [Security] Firebase Admin SDK via ${sourceDesc} initialisiert.`);
     } else {
-        admin.initializeApp();
+        initializeApp();
         console.log('ℹ️ [Security] Firebase Admin SDK mit Standard-Credentials initialisiert.');
     }
 } catch (error) {
     console.warn('⚠️ [Security Warning] Firebase Admin SDK Initialisierung:', error.message);
 }
 
-const db = admin.apps.length ? admin.firestore() : null;
-const authAdmin = admin.apps.length ? admin.auth() : null;
+const db = getApps().length ? getFirestore() : null;
+const authAdmin = getApps().length ? getAuth() : null;
 
 // In-Memory Fallback Stores für lokale Entwicklungs-Tests ohne Firebase
 const memoryProposals = new Map();
@@ -322,11 +326,11 @@ function hasActiveProEntitlement(data) {
 function periodEndFromStripeObject(subscription) {
     const unixSeconds = subscription?.current_period_end
         || subscription?.items?.data?.[0]?.current_period_end;
-    return unixSeconds ? new Date(unixSeconds * 1000) : new Date(Date.now() + THIRTY_DAYS_MS);
+    return Number.isFinite(unixSeconds) && unixSeconds > 0 ? new Date(unixSeconds * 1000) : null;
 }
 
 function firestoreTimestamp(date) {
-    return admin.firestore.Timestamp.fromDate(date);
+    return Timestamp.fromDate(date);
 }
 
 function configuredAgencyPriceIds() {
@@ -350,41 +354,7 @@ function priceForCountry(country) {
     return priceByCountry[code] || process.env.AGENCY_OS_PRICE_EUR_MONTHLY;
 }
 
-function isPrivateAddress(address) {
-    const normalized = String(address || '').toLowerCase();
-    if (normalized === 'localhost' || normalized === '::1' || normalized.endsWith('.local')) return true;
-    if (net.isIPv4(normalized)) {
-        const octets = normalized.split('.').map(Number);
-        return octets[0] === 10
-            || octets[0] === 127
-            || (octets[0] === 169 && octets[1] === 254)
-            || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)
-            || (octets[0] === 192 && octets[1] === 168);
-    }
-    return net.isIPv6(normalized)
-        && (normalized.startsWith('fc') || normalized.startsWith('fd') || normalized.startsWith('fe80'));
-}
 
-async function validateOutboundUrl(rawUrl, { allowHttp = false } = {}) {
-    let parsed;
-    try {
-        parsed = new URL(String(rawUrl || '').trim());
-    } catch {
-        throw new Error('Ungültige Webhook-URL.');
-    }
-    if (!['https:', ...(allowHttp && !isProduction ? ['http:'] : [])].includes(parsed.protocol)) {
-        throw new Error('Webhook-URLs müssen HTTPS verwenden.');
-    }
-    if (parsed.username || parsed.password || parsed.port === '0') {
-        throw new Error('Webhook-URL enthält nicht erlaubte Verbindungsdaten.');
-    }
-    if (isPrivateAddress(parsed.hostname)) throw new Error('Private oder lokale Webhook-Ziele sind nicht erlaubt.');
-    const addresses = await dns.lookup(parsed.hostname, { all: true });
-    if (!addresses.length || addresses.some(entry => isPrivateAddress(entry.address))) {
-        throw new Error('Webhook-Ziel konnte nicht sicher validiert werden.');
-    }
-    return parsed.toString();
-}
 
 async function claimStripeEvent(eventId) {
     if (!db || !eventId) return true;
@@ -394,7 +364,7 @@ async function claimStripeEvent(eventId) {
         if (existing.exists) return false;
         transaction.create(ref, {
             eventType: 'stripe',
-            receivedAt: admin.firestore.FieldValue.serverTimestamp()
+            receivedAt: FieldValue.serverTimestamp()
         });
         return true;
     });
@@ -419,31 +389,33 @@ async function writeAgencyProductAccess(userId, data) {
     await db.collection('users').doc(userId).collection('productAccess').doc('agency_os').set({
         product: 'agency_os',
         ...data,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        updatedAt: FieldValue.serverTimestamp()
     }, { merge: true });
 }
 
 async function applySubscriptionState(subscription, overrides = {}) {
-    if (!db || !subscription?.customer) return;
+    if (!db || !isAgencySubscription(subscription, configuredAgencyPriceIds())) return;
 
     const periodEnd = periodEndFromStripeObject(subscription);
     const status = String(overrides.status || subscription.status || 'active').toLowerCase();
     const accessUntil = overrides.accessUntil || periodEnd;
+    if (!accessUntil) return;
     const hasAccess = ['active', 'trialing', 'past_due'].includes(status)
         && accessUntil.getTime() > Date.now();
     const users = await usersForStripeCustomer(subscription.customer);
 
     for (const doc of users) {
+        if (!linkedSubscription(doc.data(), subscription)) continue;
         const profileUpdate = {
             isPro: hasAccess,
             plan: hasAccess ? 'agencyos_pro' : 'free',
             subscriptionStatus: status,
             subscriptionAccessUntil: firestoreTimestamp(accessUntil),
-            subscriptionCurrentPeriodEnd: firestoreTimestamp(periodEnd),
+            subscriptionCurrentPeriodEnd: periodEnd ? firestoreTimestamp(periodEnd) : null,
             cancelAtPeriodEnd: Boolean(subscription.cancel_at_period_end),
             stripeSubscriptionId: subscription.id || null,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-            ...(hasAccess ? {} : { downgradedAt: admin.firestore.FieldValue.serverTimestamp() })
+            updatedAt: FieldValue.serverTimestamp(),
+            ...(hasAccess ? {} : { downgradedAt: FieldValue.serverTimestamp() })
         };
         await doc.ref.set(profileUpdate, { merge: true });
         await writeAgencyProductAccess(doc.id, {
@@ -459,8 +431,8 @@ async function applySubscriptionState(subscription, overrides = {}) {
 async function applyPaidCheckoutSession(session) {
     const metadata = session.metadata || {};
     const userId = session.client_reference_id || metadata.userId;
-    if (!userId || metadata.app !== 'agencyos') return false;
-    if (session.payment_status && session.payment_status !== 'paid') return false;
+    if (!userId || metadata.app !== 'agencyos' || (metadata.userId && metadata.userId !== userId)) return false;
+    if (session.payment_status !== 'paid') return false;
     if (!db || !stripe || !session.subscription) return false;
 
     const lineItems = await stripe.checkout.sessions.listLineItems(session.id, { limit: 10 });
@@ -471,10 +443,14 @@ async function applyPaidCheckoutSession(session) {
     }
 
     const subscription = await stripe.subscriptions.retrieve(session.subscription);
+    if (!isAgencySubscription(subscription, acceptedPrices) || subscription.customer !== session.customer) return false;
     const periodEnd = periodEndFromStripeObject(subscription);
+    if (!periodEnd) return false;
     const userRef = db.collection('users').doc(userId);
     const userDoc = await userRef.get();
-    const userData = userDoc.exists ? userDoc.data() : {};
+    if (!userDoc.exists) return false;
+    const userData = userDoc.data();
+    if (userData.stripeCustomerId && userData.stripeCustomerId !== subscription.customer) return false;
 
     const profileUpdate = {
         uid: userId,
@@ -487,8 +463,8 @@ async function applyPaidCheckoutSession(session) {
         subscriptionAccessUntil: firestoreTimestamp(periodEnd),
         subscriptionCurrentPeriodEnd: firestoreTimestamp(periodEnd),
         cancelAtPeriodEnd: Boolean(subscription.cancel_at_period_end),
-        upgradedAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        upgradedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
     };
     await userRef.set(profileUpdate, { merge: true });
     await writeAgencyProductAccess(userId, {
@@ -508,7 +484,7 @@ async function applyPaidCheckoutSession(session) {
                 name: customerName,
                 portalUrl: `${process.env.BASE_URL || 'https://agencyos.com'}/index.html?openSettings=billing`
             });
-            await userRef.set({ subscriptionConfirmationSentAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+            await userRef.set({ subscriptionConfirmationSentAt: FieldValue.serverTimestamp() }, { merge: true });
         }
     }
     return true;
@@ -564,86 +540,36 @@ app.post('/api/webhook', express.raw({ type: 'application/json' }), async (req, 
 
             case 'invoice.payment_failed': {
                 const invoice = event.data.object;
-                const customerId = invoice.customer;
-                const hostedInvoiceUrl = invoice.hosted_invoice_url || '';
-                let customerEmail = invoice.customer_email || '';
-                let customerName = invoice.customer_name || 'Kunde';
-
-                console.warn(`⚠️ [Payment Dunning] Zahlung fehlgeschlagen für Customer: ${customerId}`);
-
-                if (db && customerId) {
-                    const usersSnapshot = await db.collection('users').where('stripeCustomerId', '==', customerId).get();
-                    for (const doc of usersSnapshot.docs) {
-                        const uData = doc.data();
-                        customerEmail = customerEmail || uData.email || uData.agencyEmail || '';
-                        customerName = customerName !== 'Kunde' ? customerName : (uData.agencyName || uData.displayName || 'Kunde');
-                        const accessUntil = getAccessUntilMillis(uData);
-                        await doc.ref.set({
-                            isPro: accessUntil > Date.now(),
-                            plan: accessUntil > Date.now() ? 'agencyos_pro' : 'free',
-                            subscriptionStatus: 'past_due',
-                            paymentFailedAt: admin.firestore.FieldValue.serverTimestamp(),
-                            updatedAt: admin.firestore.FieldValue.serverTimestamp()
-                        }, { merge: true });
-                        await writeAgencyProductAccess(doc.id, {
-                            plan: accessUntil > Date.now() ? 'agencyos_pro' : 'free',
-                            active: accessUntil > Date.now(),
-                            status: 'past_due',
-                            accessUntil: accessUntil ? firestoreTimestamp(new Date(accessUntil)) : null,
-                            stripeSubscriptionId: uData.stripeSubscriptionId || null
-                        });
-                    }
-                }
-
-                if (customerEmail) {
-                    const baseUrl = process.env.BASE_URL || 'https://agencyos.com';
-                    const portalDirectUrl = `${baseUrl}/index.html?openSettings=billing`;
-                    await sendPaymentFailedEmail({
-                        to: customerEmail,
-                        name: customerName,
-                        portalUrl: portalDirectUrl,
-                        invoiceUrl: hostedInvoiceUrl
-                    });
-                }
-                break;
-            }
-
-            case 'invoice.payment_succeeded': {
-                const invoice = event.data.object;
-                const customerId = invoice.customer;
-                if (stripe && invoice.subscription) {
-                    const subscription = await stripe.subscriptions.retrieve(invoice.subscription);
-                    await applySubscriptionState(subscription, { status: 'active' });
-                } else if (db && customerId) {
-                    const usersSnapshot = await db.collection('users').where('stripeCustomerId', '==', customerId).get();
-                    for (const doc of usersSnapshot.docs) {
-                        const accessUntil = getAccessUntilMillis(doc.data());
-                        await doc.ref.set({
-                            isPro: accessUntil > Date.now(),
-                            plan: accessUntil > Date.now() ? 'agencyos_pro' : 'free',
-                            subscriptionStatus: 'active',
-                            subscriptionAccessUntil: accessUntil ? firestoreTimestamp(new Date(accessUntil)) : null,
-                            lastPaymentAt: admin.firestore.FieldValue.serverTimestamp(),
-                            updatedAt: admin.firestore.FieldValue.serverTimestamp()
-                        }, { merge: true });
-                        await writeAgencyProductAccess(doc.id, {
-                            plan: accessUntil > Date.now() ? 'agencyos_pro' : 'free',
-                            active: accessUntil > Date.now(),
-                            status: 'active',
-                            accessUntil: accessUntil ? firestoreTimestamp(new Date(accessUntil)) : null,
-                            stripeSubscriptionId: doc.data().stripeSubscriptionId || null
+                const id = invoiceSubscriptionId(invoice);
+                if (!stripe || !db || !id) break;
+                const subscription = await stripe.subscriptions.retrieve(id);
+                if (!isAgencySubscription(subscription, configuredAgencyPriceIds())
+                    || subscription.customer !== invoice.customer) break;
+                const users = (await usersForStripeCustomer(subscription.customer))
+                    .filter(doc => linkedSubscription(doc.data(), subscription));
+                if (!users.length) break;
+                await applySubscriptionState(subscription, { status: 'past_due' });
+                for (const doc of users) {
+                    await doc.ref.set({ paymentFailedAt: FieldValue.serverTimestamp() }, { merge: true });
+                    const profile = doc.data();
+                    if (profile.email) {
+                        await sendPaymentFailedEmail({
+                            to: profile.email,
+                            name: profile.agencyName || profile.displayName || 'Kunde',
+                            portalUrl: `${process.env.BASE_URL || 'https://agencyos.com'}/index.html?openSettings=billing`,
+                            invoiceUrl: invoice.hosted_invoice_url || ''
                         });
                     }
                 }
                 break;
             }
-
+            case 'invoice.payment_succeeded':
             case 'invoice.paid': {
                 const invoice = event.data.object;
-                if (stripe && invoice.subscription) {
-                    const subscription = await stripe.subscriptions.retrieve(invoice.subscription);
-                    await applySubscriptionState(subscription, { status: 'active' });
-                }
+                const id = invoiceSubscriptionId(invoice);
+                if (!stripe || !id) break;
+                const subscription = await stripe.subscriptions.retrieve(id);
+                if (subscription.customer === invoice.customer) await applySubscriptionState(subscription);
                 break;
             }
         }
@@ -718,19 +644,18 @@ app.get('/api/user/profile', verifyFirebaseAuth, requireAuth, async (req, res) =
 
     try {
         const userRef = db.collection('users').doc(req.user.uid);
-        const userDoc = await userRef.get();
-        let data;
-
-        if (!userDoc.exists) {
-            data = profileDefaults(req.user);
-            await userRef.set({
-                ...data,
-                createdAt: admin.firestore.FieldValue.serverTimestamp(),
-                updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        const data = await db.runTransaction(async tx => {
+            const userDoc = await tx.get(userRef);
+            if (userDoc.exists) return userDoc.data();
+            const defaults = profileDefaults(req.user);
+            tx.create(userRef, {
+                ...defaults,
+                createdAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp()
             });
-        } else {
-            data = userDoc.data();
-        }
+            return defaults;
+        });
+        res.set('Cache-Control', 'no-store');
 
         res.json({ success: true, profile: publicProfile(data, req.user) });
     } catch (error) {
@@ -782,7 +707,7 @@ app.post('/api/user/profile', verifyFirebaseAuth, requireAuth, async (req, res) 
         const userRef = db.collection('users').doc(req.user.uid);
         await userRef.set({
             ...update,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp()
+            updatedAt: FieldValue.serverTimestamp()
         }, { merge: true });
         const saved = await userRef.get();
 
@@ -818,7 +743,7 @@ app.post('/api/user/logo', verifyFirebaseAuth, requireAuth, requirePro, async (r
         const extension = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' }[contentType];
         const storageBucket = process.env.FIREBASE_STORAGE_BUCKET
             || `${process.env.FIREBASE_PROJECT_ID || 'polymath-productions'}.firebasestorage.app`;
-        const bucket = admin.storage().bucket(storageBucket);
+        const bucket = getStorage().bucket(storageBucket);
         const file = bucket.file(`logos/${req.user.uid}/${crypto.randomUUID()}.${extension}`);
         await file.save(buffer, {
             resumable: false,
@@ -832,7 +757,7 @@ app.post('/api/user/logo', verifyFirebaseAuth, requireAuth, requirePro, async (r
         await db.collection('users').doc(req.user.uid).set({
             logoUrl,
             brandLogoUrl: logoUrl,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp()
+            updatedAt: FieldValue.serverTimestamp()
         }, { merge: true });
 
         res.json({ success: true, logoUrl });
@@ -853,6 +778,9 @@ app.get('/api/user/export', verifyFirebaseAuth, requireAuth, async (req, res) =>
             .get();
         const profileData = userDoc.exists ? userDoc.data() : profileDefaults(req.user);
         const proposals = proposalsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        const privateSnapshot = await userDoc.ref.collection(PRIVATE_DOCUMENTS).get();
+        const privateDocuments = privateSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        res.set('Cache-Control', 'no-store');
 
         res.json({
             success: true,
@@ -865,6 +793,7 @@ app.get('/api/user/export', verifyFirebaseAuth, requireAuth, async (req, res) =>
             },
             profileData,
             proposals,
+            privateDocuments,
             exportDate: new Date().toISOString()
         });
     } catch (error) {
@@ -921,7 +850,7 @@ async function dispatchOutboundWebhook(userId, eventName, payload) {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 8000);
 
-        const response = await fetch(safeUrl, {
+        const response = await sendWebhook(safeUrl, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -952,35 +881,34 @@ app.post('/api/generate', verifyFirebaseAuth, requireAuth, async (req, res) => {
             return res.status(400).json({ error: 'Kundenname und Projektziele sind erforderlich.' });
         }
 
-        // Zero-Risk Quota Check (Type-Specific: 1 document of each type for Free tier)
-        if (req.user && req.user.uid && db) {
+        if (!validType(documentType)) {
+            return res.status(400).json({ error: 'INVALID_DOCUMENT_TYPE' });
+        }
+
+        if (!db) return res.status(503).json({ error: 'DOCUMENT_QUOTA_UNAVAILABLE' });
+        const userRef = db.collection('users').doc(req.user.uid);
+        const input = { clientName, projectGoals, deliverables: deliverables || '', category: category || 'Web Development & Design',
+            budget: budget || 'As agreed', deadline: deadline || '4-6 weeks', agencyName: agencyName || 'Agency',
+            agencyEmail: agencyEmail || '', language, tone, documentType };
+        try { documentSnapshot(input, '<p>Validation</p>'); }
+        catch { return res.status(400).json({ error: 'INVALID_DOCUMENT_INPUT' }); }
+        const limitReached = () => res.status(403).json({
+            error: 'PAYWALL_LIMIT_REACHED',
+            message: `Dein kostenloses Dokument vom Typ „${FREE_DOCUMENT_TYPES[documentType]}“ ist aufgebraucht. Upgrade auf Pro, um unbegrenzt Dokumente zu erstellen.`
+        });
+        const quotaUnavailable = () => res.status(503).json({ error: 'DOCUMENT_QUOTA_UNAVAILABLE' });
+
+        if (userRef) {
             try {
-                const userDoc = await db.collection('users').doc(req.user.uid).get();
-
-                if (userDoc.exists) {
-                    const userData = userDoc.data();
-                    const isPro = hasActiveProEntitlement(userData);
-                    const totalFreeUsed = userData.freeProposalsUsed || 0;
-
-                    if (!isPro && totalFreeUsed >= 1) {
-                        const docTypeNames = {
-                            proposal: 'Angebot',
-                            briefing: 'Briefing',
-                            contract: 'Vertrag',
-                            roadmap: 'Roadmap',
-                            signoff: 'Abnahme',
-                            invoice: 'Rechnung'
-                        };
-                        const currentName = docTypeNames[documentType] || 'Angebot';
-                        console.log(`🛑 [Zero-Risk Block] User ${req.user.uid} hat Free-Limit für ${documentType} erreicht. LLM-Call abgebrochen.`);
-                        return res.status(403).json({
-                            error: 'PAYWALL_LIMIT_REACHED',
-                            message: `Dein kostenloses ${currentName} ist aufgebraucht. Upgrade auf Pro (29€/Monat), um ab sofort unbegrenzt Dokumente zu generieren.`
-                        });
-                    }
+                const snapshot = await userRef.get();
+                if (!snapshot.exists) return quotaUnavailable();
+                const profile = snapshot.data();
+                if (!hasActiveProEntitlement(profile) && usedFreeDocumentType(profile, documentType)) {
+                    return limitReached();
                 }
-            } catch (quotaErr) {
-                console.warn('⚠️ [Firestore Quota Check Warning] Konnte Quota nicht in Firestore abfragen:', quotaErr.message);
+            } catch (err) {
+                console.warn('Dokumentkontingent konnte nicht geladen werden:', err.message);
+                return quotaUnavailable();
             }
         }
 
@@ -1127,31 +1055,22 @@ ${docStructureGuide}`;
             });
         }
 
-        // Zero-Risk Quota Increment (for Free tier users)
-        if (req.user && req.user.uid && db) {
-            try {
-                const userRef = db.collection('users').doc(req.user.uid);
-                const userDoc = await userRef.get();
-                if (userDoc.exists) {
-                    const userData = userDoc.data();
-                    if (!hasActiveProEntitlement(userData)) {
-                        const updatePayload = {
-                            freeProposalsUsed: admin.firestore.FieldValue.increment(1),
-                            lastExportAt: admin.firestore.FieldValue.serverTimestamp()
-                        };
-                        updatePayload[`freeProposalsUsedByDocType.${documentType}`] = admin.firestore.FieldValue.increment(1);
-                        await userRef.update(updatePayload);
-                        console.log(`📊 [Quota] Generation atomar erhöht für Free-User: ${req.user.uid} (Typ: ${documentType})`);
-                    }
-                }
-            } catch (err) {
-                console.warn('⚠️ [Quota Update Warning] Konnte Quota nach Generation nicht inkrementieren:', err.message);
-            }
+        let document;
+        try { document = documentSnapshot(input, generatedHTML); }
+        catch { return res.status(502).json({ error: 'DOCUMENT_GENERATION_INVALID' }); }
+        let applied;
+        try { applied = await commitGeneration(db, userRef, document, hasActiveProEntitlement); }
+        catch (err) {
+            console.warn('Dokument konnte nicht gespeichert werden:', err.message);
+            return quotaUnavailable();
         }
+        if (applied === 'unavailable') return quotaUnavailable();
+        if (applied === 'limit') return limitReached();
 
         res.json({
             success: true,
-            html: generatedHTML,
+            html: document.html,
+            saved: applied === 'saved',
             language: language,
             tone: tone,
             category: safeCategory,
@@ -1161,6 +1080,20 @@ ${docStructureGuide}`;
     } catch (error) {
         console.error('❌ [LLM Error] Fehler bei der Dokumentenerstellung:', error);
         res.status(500).json({ error: error.message });
+    }
+});
+
+app.get('/api/private-documents/:type', verifyFirebaseAuth, requireAuth, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!db) return res.status(503).json({ error: 'DOCUMENT_BACKEND_UNAVAILABLE' });
+    if (!validType(req.params.type)) return res.status(400).json({ error: 'INVALID_DOCUMENT_TYPE' });
+    try {
+        const document = await readPrivateDocument(db.collection('users').doc(req.user.uid), req.params.type);
+        if (!document) return res.status(404).json({ error: 'DOCUMENT_NOT_FOUND' });
+        return res.json({ success: true, document });
+    } catch (err) {
+        console.warn('Privates Dokument konnte nicht geladen werden:', err.message);
+        return res.status(503).json({ error: 'DOCUMENT_READ_FAILED' });
     }
 });
 
@@ -1542,10 +1475,9 @@ app.post('/api/track-export', verifyFirebaseAuth, requireAuth, async (req, res) 
                 const userData = userDoc.data();
                 if (!hasActiveProEntitlement(userData)) {
                     await userRef.update({
-                        freeProposalsUsed: admin.firestore.FieldValue.increment(1),
-                        lastExportAt: admin.firestore.FieldValue.serverTimestamp()
+                        lastExportAt: FieldValue.serverTimestamp()
                     });
-                    console.log(`📊 [Quota] Export atomar erhöht für Free-User: ${userId}`);
+                    console.log(`📊 [Export] Zeitstempel für Free-User gespeichert: ${userId}`);
                 }
             }
         }
@@ -1565,6 +1497,7 @@ app.post('/api/track-export', verifyFirebaseAuth, requireAuth, async (req, res) 
  * Helper function to handle saving/publishing a proposal
  */
 async function handleSaveProposal(req, res) {
+    if (!db) return res.status(503).json({ error: 'DOCUMENT_BACKEND_UNAVAILABLE' });
     try {
         const userId = req.user.uid;
 
@@ -1644,7 +1577,7 @@ async function handleSaveProposal(req, res) {
             agencyName: escapeHtml(agencyName || 'Agentur'),
             agencyEmail: agencyEmail || '',
             logoUrl: logoUrl || '',
-            proposalHTML: proposalHTML,
+            proposalHTML: sanitizeDocument(proposalHTML),
             roiCalculator: cleanRoiCalculator,
             autoFollowUp: autoFollowUp !== false,
             followUpSentAt: null,
@@ -1665,7 +1598,7 @@ async function handleSaveProposal(req, res) {
         if (db) {
             await db.collection('proposals').doc(proposalId).set({
                 ...proposalData,
-                serverCreatedAt: admin.firestore.FieldValue.serverTimestamp()
+                serverCreatedAt: FieldValue.serverTimestamp()
             });
         } else {
             memoryProposals.set(proposalId, proposalData);
@@ -1799,7 +1732,7 @@ app.get('/api/proposals/:id', async (req, res) => {
         }
 
         // Wenn ein Token im Dokument hinterlegt ist, validieren
-        if (proposal.securityToken && proposal.securityToken !== token) {
+        if (!proposal.securityToken || typeof token !== 'string' || proposal.securityToken !== token) {
             return res.status(403).json({ error: 'FORBIDDEN', message: 'Ungültiger oder abgelaufener Freigabe-Link.' });
         }
 
@@ -1826,7 +1759,7 @@ app.get('/api/proposals/:id', async (req, res) => {
 
         res.json({
             success: true,
-            proposal,
+            proposal: { ...proposal, proposalHTML: sanitizeDocument(proposal.proposalHTML || '') },
             branding: branding || {
                 agencyName: 'AgencyOS',
                 brandLogoUrl: proposal.logoUrl || '',
@@ -1898,7 +1831,7 @@ app.post('/api/proposals/:id/duplicate', verifyFirebaseAuth, requireAuth, async 
         if (db) {
             await db.collection('proposals').doc(newProposalId).set({
                 ...duplicatedData,
-                serverCreatedAt: admin.firestore.FieldValue.serverTimestamp()
+                serverCreatedAt: FieldValue.serverTimestamp()
             });
         } else {
             memoryProposals.set(newProposalId, duplicatedData);
@@ -2404,7 +2337,7 @@ async function handleTrackProposalOpen(req, res) {
             return res.status(404).json({ error: 'NOT_FOUND' });
         }
 
-        if (proposal.securityToken && proposal.securityToken !== token) {
+        if (!proposal.securityToken || typeof token !== 'string' || proposal.securityToken !== token) {
             return res.status(403).json({ error: 'FORBIDDEN' });
         }
 
@@ -2425,7 +2358,7 @@ async function handleTrackProposalOpen(req, res) {
         if (db && proposalRef) {
             await proposalRef.update({
                 ...updateData,
-                viewCount: admin.firestore.FieldValue.increment(1)
+                viewCount: FieldValue.increment(1)
             });
         } else {
             Object.assign(proposal, updateData);
@@ -2484,7 +2417,7 @@ app.post('/api/proposals/:id/ping', async (req, res) => {
             return res.status(404).json({ error: 'NOT_FOUND' });
         }
 
-        if (proposal.securityToken && proposal.securityToken !== token) {
+        if (!proposal.securityToken || typeof token !== 'string' || proposal.securityToken !== token) {
             return res.status(403).json({ error: 'FORBIDDEN' });
         }
 
@@ -2493,7 +2426,7 @@ app.post('/api/proposals/:id/ping', async (req, res) => {
 
         if (db && proposalRef) {
             await proposalRef.update({
-                totalDurationSeconds: admin.firestore.FieldValue.increment(secondsToAdd),
+                totalDurationSeconds: FieldValue.increment(secondsToAdd),
                 lastPingAt: now
             });
         } else {
@@ -2540,7 +2473,7 @@ async function handleSignAndAcceptProposal(req, res) {
             return res.status(404).json({ error: 'NOT_FOUND', message: 'Angebot nicht gefunden.' });
         }
 
-        if (proposal.securityToken && proposal.securityToken !== token) {
+        if (!proposal.securityToken || typeof token !== 'string' || proposal.securityToken !== token) {
             return res.status(403).json({ error: 'FORBIDDEN', message: 'Ungültiger Freigabe-Link.' });
         }
 
@@ -2565,7 +2498,7 @@ async function handleSignAndAcceptProposal(req, res) {
                 status: 'signed',
                 signedAt: signedAt,
                 signature: signaturePayload,
-                serverSignedAt: admin.firestore.FieldValue.serverTimestamp()
+                serverSignedAt: FieldValue.serverTimestamp()
             });
         } else {
             proposal.status = 'signed';
@@ -2679,7 +2612,7 @@ app.post('/api/integrations/webhook', verifyFirebaseAuth, requireAuth, requirePr
                 webhookUrl: safeWebhookUrl,
                 webhookEvents: safeEvents,
                 webhookEnabled: Boolean(webhookEnabled),
-                updatedAt: admin.firestore.FieldValue.serverTimestamp()
+                updatedAt: FieldValue.serverTimestamp()
             }, { merge: true });
         } else {
             memoryWebhooks.set(userId, {
@@ -2726,7 +2659,7 @@ app.post('/api/integrations/test', verifyFirebaseAuth, requireAuth, requirePro, 
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 7000);
 
-        const testResponse = await fetch(safeWebhookUrl, {
+        const testResponse = await sendWebhook(safeWebhookUrl, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -2859,7 +2792,12 @@ const handleCreateCheckoutSession = async (req, res) => {
             cancel_url: `${baseUrl}/index.html?payment=canceled`,
         };
 
-        if (userEmail) {
+        if (!db) return res.status(503).json({ error: 'BILLING_BACKEND_UNAVAILABLE' });
+        const billingProfile = await db.collection('users').doc(userId).get();
+        if (!billingProfile.exists) return res.status(404).json({ error: 'PROFILE_NOT_FOUND' });
+        if (billingProfile.data().stripeCustomerId) {
+            sessionPayload.customer = billingProfile.data().stripeCustomerId;
+        } else if (userEmail) {
             sessionPayload.customer_email = userEmail;
         }
 
@@ -2906,35 +2844,10 @@ app.post('/api/create-customer-portal-session', verifyFirebaseAuth, requireAuth,
             }
         }
 
-        // 2. Fallback: Suche Kunden via E-Mail bei Stripe
-        if (!stripeCustomerId && userEmail) {
-            const existingCustomers = await stripe.customers.list({
-                email: userEmail,
-                limit: 1
-            });
-
-            if (existingCustomers.data.length > 0) {
-                stripeCustomerId = existingCustomers.data[0].id;
-                if (db) {
-                    await db.collection('users').doc(userId).set({ stripeCustomerId }, { merge: true });
-                }
-            }
-        }
-
-        // 3. Wenn immer noch kein Stripe Customer existiert: Erstelle einen neuen
-        if (!stripeCustomerId) {
-            const newCustomer = await stripe.customers.create({
-                email: userEmail,
-                metadata: {
-                    userId: userId,
-                    app: 'AgencyOS'
-                }
-            });
-            stripeCustomerId = newCustomer.id;
-            if (db) {
-                await db.collection('users').doc(userId).set({ stripeCustomerId }, { merge: true });
-            }
-        }
+        if (!stripe || !db) return res.status(503).json({ error: 'BILLING_BACKEND_UNAVAILABLE' });
+        // A verified Firebase account must use its server-stored Stripe binding.
+        // Matching customer profiles by email is not proof of ownership.
+        if (!stripeCustomerId) return res.status(404).json({ error: 'BILLING_CUSTOMER_NOT_LINKED' });
 
         // 4. Erstelle die Billing Portal Session
         const portalSession = await stripe.billingPortal.sessions.create({
@@ -2995,30 +2908,28 @@ app.post('/api/delete-account', verifyFirebaseAuth, requireAuth, async (req, res
             }
         }
 
-        if (!stripeCustomerId && userEmail) {
-            const existingCust = await stripe.customers.list({ email: userEmail, limit: 1 });
-            if (existingCust.data.length > 0) {
-                stripeCustomerId = existingCust.data[0].id;
-            }
+        if (!db || !authAdmin) return res.status(503).json({ error: 'DELETION_BACKEND_UNAVAILABLE' });
+        const userRef = db.collection('users').doc(userId);
+        const profile = await userRef.get();
+        const data = profile.exists ? profile.data() : {};
+        const accesses = await userRef.collection('productAccess').get();
+        if (accesses.docs.some(doc => doc.id !== 'agency_os')) {
+            return res.status(409).json({ error: 'SHARED_ACCOUNT_REQUIRES_REVIEW' });
         }
-
         if (stripeCustomerId) {
-            try {
-                // Suche alle aktiven oder pausierten Abonnements
-                const subscriptions = await stripe.subscriptions.list({
-                    customer: stripeCustomerId,
-                    status: 'all'
-                });
-
-                for (const sub of subscriptions.data) {
-                    if (['active', 'trialing', 'past_due', 'unpaid'].includes(sub.status)) {
-                        await stripe.subscriptions.cancel(sub.id);
-                        deletionSummary.subscriptionsCancelled++;
-                        console.log(`🔒 [Stripe] Aktive Subscription ${sub.id} sofort storniert.`);
-                    }
+            if (!stripe) return res.status(503).json({ error: 'BILLING_BACKEND_UNAVAILABLE' });
+            const eligible = [];
+            for await (const sub of stripe.subscriptions.list({ customer: stripeCustomerId, status: 'all' })) {
+                if (!['active', 'trialing', 'past_due', 'unpaid', 'paused'].includes(sub.status)) continue;
+                if (!isAgencySubscription(sub, configuredAgencyPriceIds()) || !linkedSubscription(data, sub)
+                    || sub.items.data.some(item => !configuredAgencyPriceIds().has(item?.price?.id))) {
+                    return res.status(409).json({ error: 'SHARED_ACCOUNT_REQUIRES_REVIEW' });
                 }
-            } catch (stripeErr) {
-                console.warn('⚠️ [Stripe Deletion] Warnung bei Subscription-Stornierung:', stripeErr.message);
+                eligible.push(sub);
+            }
+            for (const sub of eligible) {
+                await stripe.subscriptions.cancel(sub.id);
+                deletionSummary.subscriptionsCancelled++;
             }
         }
 
@@ -3038,13 +2949,21 @@ app.post('/api/delete-account', verifyFirebaseAuth, requireAuth, async (req, res
                     console.log(`🗑️ [Database] ${deletionSummary.proposalsDeleted} gespeicherte Angebote gelöscht.`);
                 }
             } catch (propErr) {
-                console.warn('⚠️ [Database] Fehler beim Löschen der Angebote:', propErr.message);
+                throw propErr;
             }
 
             try {
                 await db.collection('users').doc(userId).collection('productAccess').doc('agency_os').delete();
             } catch (accessErr) {
-                console.warn('⚠️ [Database] Fehler beim Löschen des Produktzugriffs:', accessErr.message);
+                throw accessErr;
+            }
+
+            // The six private generated documents belong only to this account.
+            const privateSnapshot = await db.collection('users').doc(userId).collection(PRIVATE_DOCUMENTS).get();
+            if (!privateSnapshot.empty) {
+                const batch = db.batch();
+                privateSnapshot.docs.forEach(doc => batch.delete(doc.ref));
+                await batch.commit();
             }
 
             // Nutzerdokument in Firestore löschen
@@ -3053,7 +2972,7 @@ app.post('/api/delete-account', verifyFirebaseAuth, requireAuth, async (req, res
                 deletionSummary.userDocDeleted = true;
                 console.log(`🗑️ [Database] Firestore Nutzerdokument users/${userId} restlos entfernt.`);
             } catch (uDocErr) {
-                console.warn('⚠️ [Database] Fehler beim Löschen des Nutzerdokuments:', uDocErr.message);
+                throw uDocErr;
             }
         }
 
@@ -3070,7 +2989,7 @@ app.post('/api/delete-account', verifyFirebaseAuth, requireAuth, async (req, res
                 deletionSummary.authDeleted = true;
                 console.log(`🗑️ [Firebase Auth] Benutzer ${userId} aus Firebase Auth entfernt.`);
             } catch (authErr) {
-                console.error('❌ [Firebase Auth] Fehler beim Löschen des Auth-Benutzers:', authErr.message);
+                throw authErr;
             }
         }
 
@@ -3224,8 +3143,8 @@ async function reconcileExpiredEntitlements() {
                     isPro: false,
                     plan: 'free',
                     subscriptionStatus: doc.data().subscriptionStatus || 'expired',
-                    downgradedAt: admin.firestore.FieldValue.serverTimestamp(),
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp()
+                    downgradedAt: FieldValue.serverTimestamp(),
+                    updatedAt: FieldValue.serverTimestamp()
                 }, { merge: true });
                 batch.set(doc.ref.collection('productAccess').doc('agency_os'), {
                     product: 'agency_os',
@@ -3234,7 +3153,7 @@ async function reconcileExpiredEntitlements() {
                     status: doc.data().subscriptionStatus || 'expired',
                     accessUntil: doc.data().subscriptionAccessUntil || null,
                     stripeSubscriptionId: doc.data().stripeSubscriptionId || null,
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp()
+                    updatedAt: FieldValue.serverTimestamp()
                 }, { merge: true });
                 changed++;
             }
@@ -3246,7 +3165,7 @@ async function reconcileExpiredEntitlements() {
     }
 }
 
-app.listen(PORT, () => {
+if (require.main === module) app.listen(PORT, () => {
     console.log(`
 🚀 =======================================================
    AgencyOS Pro v3 (B2B Multi-Feature SaaS) läuft
@@ -3265,3 +3184,5 @@ app.listen(PORT, () => {
     reconcileExpiredEntitlements();
     setInterval(reconcileExpiredEntitlements, 15 * 60 * 1000).unref();
 });
+
+module.exports = app;

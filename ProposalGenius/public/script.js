@@ -53,6 +53,10 @@ let currentUserProfile = {
 };
 let isProposalGenerated = false;
 let activePublishedProposalId = null;
+let privateDocumentOwner = null;
+let privateDocumentType = null;
+let documentRequestVersion = 0;
+let generatingDocument = false;
 
 const defaultDocConfig = {
     proposal: {
@@ -833,6 +837,27 @@ async function handleAuthStateChange(user) {
     const docBlurWrapper = document.getElementById('documentBlurWrapper');
     const unlockOverlay = document.getElementById('unlockOverlay');
 
+    if ((currentUser?.uid || null) !== (user?.uid || null)) {
+        ++documentRequestVersion;
+        generatingDocument = false;
+        privateDocumentOwner = privateDocumentType = null;
+        activePublishedProposalId = null;
+        isProposalGenerated = false;
+        userProposalsList = [];
+        stopAnalyticsPolling();
+        currentUserProfile = { isPro: false, freeProposalsUsed: 0, freeProposalsUsedByDocType: {} };
+        for (const id of ['clientName', 'agencyName', 'agencyEmail', 'projectGoals', 'projectDeliverables', 'projectBudget', 'projectDeadline', 'projectCategory']) {
+            const input = document.getElementById(id);
+            if (input) input.value = '';
+        }
+        const logo = document.getElementById('docLogo');
+        if (logo) { logo.removeAttribute('src'); logo.classList.add('hidden'); }
+        document.getElementById('loader')?.classList.add('hidden');
+        document.getElementById('openTrackingModalBtn')?.classList.add('hidden');
+        const table = document.getElementById('dashboardTableBody');
+        if (table) table.replaceChildren();
+        updateLivePreview();
+    }
     if (user) {
         currentUser = user;
         guestControls.classList.add('hidden');
@@ -844,7 +869,7 @@ async function handleAuthStateChange(user) {
         setTimeout(() => unlockOverlay.classList.add('hidden'), 300);
 
         await loadUserData(user.uid);
-        loadUserProposals();
+        if (currentUser?.uid === user.uid) loadUserProposals();
     } else {
         currentUser = null;
         guestControls.classList.remove('hidden');
@@ -875,6 +900,7 @@ async function loadUserData(uid) {
             throw new Error(result.message || result.error || 'Profil konnte nicht geladen werden.');
         }
 
+        if (currentUser?.uid !== uid) return;
         currentUserProfile = {
             freeProposalsUsedByDocType: {},
             ...currentUserProfile,
@@ -926,6 +952,8 @@ function updatePlanBadge() {
         invoice: 'Rechnung'
     };
     const currentName = docTypeNames[docTypeVal] || 'Angebot';
+    const reopenBtn = document.getElementById('reopenPrivateDocumentBtn');
+    reopenBtn?.classList.toggle('hidden', !currentUser);
 
     if (!currentUser) {
         planBadge.className = "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-800 text-slate-300 border border-slate-700";
@@ -988,6 +1016,12 @@ function updateWatermark() {
 let previousDocType = 'proposal';
 
 function handleDocumentTypeChange() {
+    ++documentRequestVersion;
+    generatingDocument = false;
+    privateDocumentOwner = privateDocumentType = null;
+    isProposalGenerated = false;
+    activePublishedProposalId = null;
+    document.getElementById('loader')?.classList.add('hidden');
     const docTypeVal = document.getElementById('documentTypeSelect')?.value || 'proposal';
     
     // 1. Get configs for current and previous types
@@ -1123,6 +1157,25 @@ function bindFormEvents() {
     });
 
     document.getElementById('generateBtn').addEventListener('click', handleGenerateProposal);
+    document.getElementById('reopenPrivateDocumentBtn')?.addEventListener('click', reopenPrivateDocument);
+    const content = document.getElementById('aiTextContent');
+    // Rich HTML from another page must never be inserted into this origin.
+    content?.addEventListener('paste', event => {
+        event.preventDefault();
+        const text = event.clipboardData?.getData('text/plain') || '';
+        const selection = window.getSelection();
+        if (!selection?.rangeCount) return;
+        const range = selection.getRangeAt(0);
+        if (!content.contains(range.commonAncestorContainer)) return;
+        range.deleteContents();
+        const node = document.createTextNode(text);
+        range.insertNode(node);
+        range.setStartAfter(node);
+        range.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(range);
+    });
+    content?.addEventListener('drop', event => event.preventDefault());
     document.getElementById('exportBtn').addEventListener('click', handlePDFExport);
     document.getElementById('resetDocBtn').addEventListener('click', resetDocument);
 
@@ -1184,6 +1237,52 @@ function updateLivePreview() {
 // =============================================================================
 // 9. FEATURE 4: i18n KI GENERATOR
 // =============================================================================
+async function reopenPrivateDocument() {
+    if (!currentUser) return;
+    const owner = currentUser.uid;
+    const type = document.getElementById('documentTypeSelect').value;
+    const version = ++documentRequestVersion;
+    generatingDocument = false;
+    document.getElementById('loader')?.classList.add('hidden');
+    const status = document.getElementById('statusText');
+    const isCurrent = () => currentUser?.uid === owner && version === documentRequestVersion
+        && document.getElementById('documentTypeSelect').value === type;
+    try {
+        const headers = await getAuthHeaders();
+        if (!isCurrent()) return;
+        const response = await fetch('/api/private-documents/' + encodeURIComponent(type), { headers, cache: 'no-store' });
+        if (!isCurrent()) return;
+        if (response.status === 404) {
+            status.textContent = 'Für diesen Typ wurde noch kein privates Dokument gespeichert.';
+            return;
+        }
+        if (!response.ok) throw new Error('DOCUMENT_READ_FAILED');
+        const data = (await response.json()).document;
+        if (!isCurrent() || data?.documentType !== type || typeof data.html !== 'string') return;
+        const fields = { clientName: 'clientName', projectGoals: 'projectGoals', projectDeliverables: 'deliverables',
+            projectCategory: 'category', projectBudget: 'budget', projectDeadline: 'deadline',
+            agencyName: 'agencyName', agencyEmail: 'agencyEmail',
+            proposalLanguageSelect: 'language', proposalToneSelect: 'tone' };
+        for (const [id, key] of Object.entries(fields)) {
+            const field = document.getElementById(id);
+            if (field && typeof data[key] === 'string') field.value = data[key];
+        }
+        selectedLanguage = ['de', 'en', 'fr', 'es'].includes(data.language) ? data.language : 'de';
+        selectedTone = data.tone || 'professional';
+        updateDocumentLanguageLabels(selectedLanguage);
+        isProposalGenerated = true;
+        privateDocumentOwner = owner;
+        privateDocumentType = type;
+        activePublishedProposalId = null;
+        document.getElementById('aiTextContent').innerHTML = data.html;
+        updateLivePreview();
+        status.textContent = 'Gespeichertes Dokument geöffnet';
+        document.getElementById('statusDot').className = 'w-2 h-2 rounded-full bg-emerald-400';
+    } catch {
+        if (isCurrent()) status.textContent = 'Dokument konnte nicht geladen werden. Bitte erneut versuchen.';
+    }
+}
+
 async function handleGenerateProposal() {
     const dict = i18nDictionary[selectedLanguage] || i18nDictionary.de;
     const client = document.getElementById('clientName').value.trim();
@@ -1220,6 +1319,12 @@ async function handleGenerateProposal() {
         return;
     }
 
+    if (generatingDocument) return;
+    generatingDocument = true;
+    const owner = currentUser?.uid || null;
+    const version = ++documentRequestVersion;
+    const isCurrent = () => (currentUser?.uid || null) === owner && version === documentRequestVersion
+        && (document.getElementById('documentTypeSelect')?.value || 'proposal') === docTypeVal;
     const loader = document.getElementById('loader');
     const statusDot = document.getElementById('statusDot');
     const statusText = document.getElementById('statusText');
@@ -1242,6 +1347,7 @@ async function handleGenerateProposal() {
     try {
         const headers = await getAuthHeaders();
 
+        if (!isCurrent()) return;
         const langVal = document.getElementById('proposalLanguageSelect')?.value || selectedLanguage;
         const toneVal = document.getElementById('proposalToneSelect')?.value || selectedTone;
 
@@ -1263,17 +1369,29 @@ async function handleGenerateProposal() {
             })
         });
 
+        if (!isCurrent()) return;
         if (response.status === 403) {
             const errData = await response.json();
+            if (!isCurrent()) return;
             loader.classList.add('hidden');
             showPaywallModal("Limit erreicht", errData.message);
             return;
         }
 
+        if (!response.ok && currentUser && !currentUserProfile.isPro) {
+            throw new Error('Dokument konnte nicht erstellt werden.');
+        }
+
         let generatedHTML = '';
         if (response.ok) {
             const data = await response.json();
+            if (!isCurrent()) return;
+            if (typeof data.html !== 'string' || (owner && !currentUserProfile.isPro && data.saved !== true)) {
+                throw new Error('DOCUMENT_NOT_SAVED');
+            }
             generatedHTML = data.html;
+            privateDocumentOwner = data.saved ? owner : null;
+            privateDocumentType = data.saved ? docTypeVal : null;
 
             // Increment local profile count on successful generate
             if (currentUser && !currentUserProfile.isPro) {
@@ -1284,6 +1402,7 @@ async function handleGenerateProposal() {
                 updatePlanBadge();
             }
         } else {
+            privateDocumentOwner = privateDocumentType = null;
             generatedHTML = buildLocalI18nDocumentTemplate(docTypeVal, selectedLanguage, client, goals, category, budget, deadline, agency, deliverables);
         }
 
@@ -1301,6 +1420,14 @@ async function handleGenerateProposal() {
         }
 
     } catch (err) {
+        if (!isCurrent()) return;
+        if (currentUser && !currentUserProfile.isPro) {
+            console.warn("Dokumenterstellung nicht verfügbar:", err);
+            loader.classList.add('hidden');
+            statusDot.className = "w-2 h-2 rounded-full bg-amber-400";
+            statusText.textContent = "Dokument konnte nicht erstellt werden. Bitte erneut versuchen.";
+            return;
+        }
         console.warn("Backend nicht erreichbar, nutze lokale Engine:", err);
         const generatedHTML = buildLocalI18nDocumentTemplate(docTypeVal, selectedLanguage, client, goals, category, budget, deadline, agency, deliverables);
         document.getElementById('aiTextContent').innerHTML = generatedHTML;
@@ -1312,6 +1439,8 @@ async function handleGenerateProposal() {
         if (!currentUser) {
             showUnlockOverlay(true);
         }
+    } finally {
+        if (isCurrent()) generatingDocument = false;
     }
 }
 
@@ -1321,6 +1450,13 @@ function buildLocalI18nProposalTemplate(lang, client, goals, category, budget, d
 }
 
 function buildLocalI18nDocumentTemplate(type, lang, client, goals, category, budget, deadline, agency, deliverables = '') {
+    client = escapeHtml(client);
+    category = escapeHtml(category);
+    budget = escapeHtml(budget);
+    deadline = escapeHtml(deadline);
+    agency = escapeHtml(agency);
+    goals = escapeHtml(goals);
+    deliverables = escapeHtml(deliverables);
     const bulletPoints = goals.split('\n').filter(line => line.trim().length > 0);
     const parsedBulletList = bulletPoints.map(item => `<li>${item.replace(/^[-*•]\s*/, '')}</li>`).join('');
 
@@ -1580,6 +1716,9 @@ function resetDocument() {
         document.getElementById('unlockOverlay').classList.add('hidden');
         document.getElementById('openTrackingModalBtn')?.classList.add('hidden');
         activePublishedProposalId = null;
+        privateDocumentOwner = privateDocumentType = null;
+        ++documentRequestVersion;
+        generatingDocument = false;
         isProposalGenerated = false;
     }
 }
@@ -2073,6 +2212,7 @@ function bindDashboardModalEvents() {
 
 async function loadUserProposals() {
     if (!currentUser) return;
+    const owner = currentUser.uid;
     const loadingEl = document.getElementById('dashboardLoading');
     const emptyEl = document.getElementById('dashboardEmptyState');
     const tableContainer = document.getElementById('dashboardTableContainer');
@@ -2091,6 +2231,7 @@ async function loadUserProposals() {
         }
 
         const data = await res.json();
+        if (currentUser?.uid !== owner) return;
         userProposalsList = data.proposals || [];
 
         if (countBadge) {
@@ -2511,16 +2652,10 @@ async function handlePDFExport() {
     }
 
     const isPro = currentUserProfile.isPro === true;
-    const freeUsed = currentUserProfile.freeProposalsUsed || 0;
-
-    if (!isPro && freeUsed >= 1) {
-        showPaywallModal(
-            "Limit erreicht",
-            "Dein kostenloses Angebot ist aufgebraucht. Upgrade auf Pro (29€/Monat), um unbegrenzt PDFs zu exportieren."
-        );
+    if (!isPro && (privateDocumentOwner !== currentUser.uid || privateDocumentType !== document.getElementById('documentTypeSelect')?.value || !isProposalGenerated)) {
+        document.getElementById('statusText').textContent = 'Bitte zuerst ein kostenloses Dokument erstellen oder öffnen.';
         return;
     }
-
     const exportBtn = document.getElementById('exportBtn');
     setButtonLoading(exportBtn, true, 'Erstelle PDF...');
 
@@ -2542,19 +2677,9 @@ async function handlePDFExport() {
         await html2pdf().set(opt).from(element).save();
 
         if (!isPro && isFirebaseReady && currentUser) {
-            const docTypeVal = document.getElementById('documentTypeSelect')?.value || 'proposal';
-            const headers = await getAuthHeaders();
-            await fetch('/api/track-export', {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify({ documentType: docTypeVal })
-            }).catch(console.warn);
-
-            if (!currentUserProfile.freeProposalsUsedByDocType) {
-                currentUserProfile.freeProposalsUsedByDocType = {};
-            }
-            currentUserProfile.freeProposalsUsedByDocType[docTypeVal] = (currentUserProfile.freeProposalsUsedByDocType[docTypeVal] || 0) + 1;
-            updatePlanBadge();
+            void getAuthHeaders()
+                .then(headers => fetch('/api/track-export', { method: 'POST', headers }))
+                .catch(console.warn);
         }
     } catch (error) {
         console.error("PDF Export Fehler:", error);
@@ -2892,7 +3017,7 @@ function bindProfileEvents() {
                 profilePlanBadge.className = 'text-[10px] font-extrabold bg-slate-700 text-slate-300 px-2 py-0.5 rounded-full';
             }
             if (profilePlanStatus) {
-                profilePlanStatus.textContent = `${currentUserProfile.freeProposalsUsed || 0} von 1 Dokument genutzt`;
+                profilePlanStatus.textContent = 'Ein kostenloses Dokument je Typ, inklusive PDF-Export.';
                 profilePlanStatus.className = 'font-medium text-slate-300';
             }
             if (profilePlanIcon) {

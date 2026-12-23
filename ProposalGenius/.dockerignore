@@ -11,3 +11,5 @@ proposalgen-*-firebase-adminsdk-*.json
 coverage
 npm-debug.log*
 docs/integration/*.local.md
+
+public/vendor
