@@ -4,9 +4,10 @@ WORKDIR /app
 ENV NODE_ENV=production
 
 COPY package*.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN npm ci --include=dev
 
 COPY --chown=100:101 . .
+RUN npm run build:vendor && npm prune --omit=dev && npm cache clean --force
 
 # Der zentrale Polymath-Service-Account ist auf dem Host nur für uid/gid
 # 100:101 lesbar. Die Ownership wird bereits beim Kopieren gesetzt, damit kein

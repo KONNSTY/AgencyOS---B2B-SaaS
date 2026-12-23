@@ -82,13 +82,11 @@
     </script>
     
     <!-- html2pdf.js CDN -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+    <script src="/vendor/html2pdf.js"></script>
     
-    <!-- Firebase SDKs (Compat v10 for CDN) -->
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-storage-compat.js"></script>
+    <!-- Firebase SDKs (Compat CDN) -->
+    <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-auth-compat.js"></script>
     
     <!-- Firebase-Konfiguration: wird im Container aus der gemeinsamen
          Polymath-Produktionsumgebung erzeugt. -->
@@ -421,6 +419,7 @@
                                 <option value="signoff">✅ Projektabnahme & Protokoll</option>
                                 <option value="invoice">💳 Rechnung / Vorab-Rechnung</option>
                             </select>
+                            <button type="button" id="reopenPrivateDocumentBtn" class="hidden mt-2 w-full rounded-lg border border-blue-500/40 text-blue-300 px-3 py-2 text-xs font-semibold hover:bg-blue-500/10">Gespeichertes Dokument öffnen</button>
                         </div>
 
                         <div>

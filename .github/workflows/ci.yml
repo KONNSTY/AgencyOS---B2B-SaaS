@@ -1,0 +1,71 @@
+name: AgencyOS QA
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: ProposalGenius
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ProposalGenius/package-lock.json
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Frozen dependencies
+        run: npm ci
+      - name: Syntax and browser PDF build
+        run: |
+          git ls-files -z -- '*.js' | xargs -0 -r -n 1 node --check
+          npm run build:vendor
+          node --check public/vendor/html2pdf.js
+      - name: Local HTTP regression tests
+        run: npm test
+      - name: Browser reload and real PDF download (synthetic accounts)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/agency-browser-venv"
+          source "$RUNNER_TEMP/agency-browser-venv/bin/activate"
+          python -m pip install --disable-pip-version-check playwright==1.62.0
+          if command -v google-chrome >/dev/null; then
+            CHROMIUM_PATH="$(command -v google-chrome)" python tests/browser-release.py
+          else
+            python -m playwright install --with-deps chromium
+            python tests/browser-release.py
+          fi
+      - name: Firestore emulator transaction regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/firestore.jar"
+          curl --fail --location --silent --show-error --max-time 120 \
+            https://storage.googleapis.com/firebase-preview-drop/emulator/cloud-firestore-emulator-v1.22.0.jar -o "$jar"
+          echo "9b6498b7f62714d67f48f59b3818883cd682dbcd46b9f59511de81c97bb5166c  $jar" | sha256sum -c -
+          java -jar "$jar" --host 127.0.0.1 --port 8878 --project_id demo-agency-release-qa > "$RUNNER_TEMP/firestore.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            if curl -s --max-time 1 http://127.0.0.1:8878/ >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -s --max-time 2 http://127.0.0.1:8878/ >/dev/null
+          FIRESTORE_EMULATOR_HOST=127.0.0.1:8878 npm run test:emulator
+      - name: Dependency audit
+        run: npm audit --audit-level=moderate
+      - name: Production image build (no deployment)
+        run: docker build --tag agencyos-qa:local .
