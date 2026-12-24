@@ -1270,6 +1270,10 @@ async function handleGenerateProposal() {
             return;
         }
 
+        if (!response.ok && currentUser && !currentUserProfile.isPro) {
+            throw new Error('Dokument konnte nicht erstellt werden.');
+        }
+
         let generatedHTML = '';
         if (response.ok) {
             const data = await response.json();
@@ -1301,6 +1305,13 @@ async function handleGenerateProposal() {
         }
 
     } catch (err) {
+        if (currentUser && !currentUserProfile.isPro) {
+            console.warn("Dokumenterstellung nicht verfügbar:", err);
+            loader.classList.add('hidden');
+            statusDot.className = "w-2 h-2 rounded-full bg-amber-400";
+            statusText.textContent = "Dokument konnte nicht erstellt werden. Bitte erneut versuchen.";
+            return;
+        }
         console.warn("Backend nicht erreichbar, nutze lokale Engine:", err);
         const generatedHTML = buildLocalI18nDocumentTemplate(docTypeVal, selectedLanguage, client, goals, category, budget, deadline, agency, deliverables);
         document.getElementById('aiTextContent').innerHTML = generatedHTML;
@@ -2511,16 +2522,6 @@ async function handlePDFExport() {
     }
 
     const isPro = currentUserProfile.isPro === true;
-    const freeUsed = currentUserProfile.freeProposalsUsed || 0;
-
-    if (!isPro && freeUsed >= 1) {
-        showPaywallModal(
-            "Limit erreicht",
-            "Dein kostenloses Angebot ist aufgebraucht. Upgrade auf Pro (29€/Monat), um unbegrenzt PDFs zu exportieren."
-        );
-        return;
-    }
-
     const exportBtn = document.getElementById('exportBtn');
     setButtonLoading(exportBtn, true, 'Erstelle PDF...');
 
@@ -2542,19 +2543,9 @@ async function handlePDFExport() {
         await html2pdf().set(opt).from(element).save();
 
         if (!isPro && isFirebaseReady && currentUser) {
-            const docTypeVal = document.getElementById('documentTypeSelect')?.value || 'proposal';
-            const headers = await getAuthHeaders();
-            await fetch('/api/track-export', {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify({ documentType: docTypeVal })
-            }).catch(console.warn);
-
-            if (!currentUserProfile.freeProposalsUsedByDocType) {
-                currentUserProfile.freeProposalsUsedByDocType = {};
-            }
-            currentUserProfile.freeProposalsUsedByDocType[docTypeVal] = (currentUserProfile.freeProposalsUsedByDocType[docTypeVal] || 0) + 1;
-            updatePlanBadge();
+            void getAuthHeaders()
+                .then(headers => fetch('/api/track-export', { method: 'POST', headers }))
+                .catch(console.warn);
         }
     } catch (error) {
         console.error("PDF Export Fehler:", error);
@@ -2892,7 +2883,7 @@ function bindProfileEvents() {
                 profilePlanBadge.className = 'text-[10px] font-extrabold bg-slate-700 text-slate-300 px-2 py-0.5 rounded-full';
             }
             if (profilePlanStatus) {
-                profilePlanStatus.textContent = `${currentUserProfile.freeProposalsUsed || 0} von 1 Dokument genutzt`;
+                profilePlanStatus.textContent = 'Ein kostenloses Dokument je Typ, inklusive PDF-Export.';
                 profilePlanStatus.className = 'font-medium text-slate-300';
             }
             if (profilePlanIcon) {

@@ -944,6 +944,19 @@ async function dispatchOutboundWebhook(userId, eventName, payload) {
 // 6. HARDENED API ENDPUNKTE (FEATURE 4: i18n MULTI-LANGUAGE GENERATOR)
 // =============================================================================
 
+const FREE_DOCUMENT_TYPES = Object.freeze({
+    proposal: 'Angebot',
+    briefing: 'Briefing',
+    contract: 'Vertrag',
+    roadmap: 'Roadmap',
+    signoff: 'Abnahme',
+    invoice: 'Rechnung'
+});
+
+function usedFreeDocumentType(profile, documentType) {
+    return (profile.freeProposalsUsedByDocType?.[documentType] || 0) >= 1;
+}
+
 app.post('/api/generate', verifyFirebaseAuth, requireAuth, async (req, res) => {
     try {
         const { clientName, projectGoals, deliverables, category, budget, deadline, agencyName, agencyEmail, language = 'de', tone = 'professional', documentType = 'proposal' } = req.body;
@@ -952,35 +965,28 @@ app.post('/api/generate', verifyFirebaseAuth, requireAuth, async (req, res) => {
             return res.status(400).json({ error: 'Kundenname und Projektziele sind erforderlich.' });
         }
 
-        // Zero-Risk Quota Check (Type-Specific: 1 document of each type for Free tier)
-        if (req.user && req.user.uid && db) {
+        if (!Object.hasOwn(FREE_DOCUMENT_TYPES, documentType)) {
+            return res.status(400).json({ error: 'INVALID_DOCUMENT_TYPE' });
+        }
+
+        const userRef = db ? db.collection('users').doc(req.user.uid) : null;
+        const limitReached = () => res.status(403).json({
+            error: 'PAYWALL_LIMIT_REACHED',
+            message: `Dein kostenloses Dokument vom Typ „${FREE_DOCUMENT_TYPES[documentType]}“ ist aufgebraucht. Upgrade auf Pro, um unbegrenzt Dokumente zu erstellen.`
+        });
+        const quotaUnavailable = () => res.status(503).json({ error: 'DOCUMENT_QUOTA_UNAVAILABLE' });
+
+        if (userRef) {
             try {
-                const userDoc = await db.collection('users').doc(req.user.uid).get();
-
-                if (userDoc.exists) {
-                    const userData = userDoc.data();
-                    const isPro = hasActiveProEntitlement(userData);
-                    const totalFreeUsed = userData.freeProposalsUsed || 0;
-
-                    if (!isPro && totalFreeUsed >= 1) {
-                        const docTypeNames = {
-                            proposal: 'Angebot',
-                            briefing: 'Briefing',
-                            contract: 'Vertrag',
-                            roadmap: 'Roadmap',
-                            signoff: 'Abnahme',
-                            invoice: 'Rechnung'
-                        };
-                        const currentName = docTypeNames[documentType] || 'Angebot';
-                        console.log(`🛑 [Zero-Risk Block] User ${req.user.uid} hat Free-Limit für ${documentType} erreicht. LLM-Call abgebrochen.`);
-                        return res.status(403).json({
-                            error: 'PAYWALL_LIMIT_REACHED',
-                            message: `Dein kostenloses ${currentName} ist aufgebraucht. Upgrade auf Pro (29€/Monat), um ab sofort unbegrenzt Dokumente zu generieren.`
-                        });
-                    }
+                const snapshot = await userRef.get();
+                if (!snapshot.exists) return quotaUnavailable();
+                const profile = snapshot.data();
+                if (!hasActiveProEntitlement(profile) && usedFreeDocumentType(profile, documentType)) {
+                    return limitReached();
                 }
-            } catch (quotaErr) {
-                console.warn('⚠️ [Firestore Quota Check Warning] Konnte Quota nicht in Firestore abfragen:', quotaErr.message);
+            } catch (err) {
+                console.warn('Dokumentkontingent konnte nicht geladen werden:', err.message);
+                return quotaUnavailable();
             }
         }
 
@@ -1127,25 +1133,25 @@ ${docStructureGuide}`;
             });
         }
 
-        // Zero-Risk Quota Increment (for Free tier users)
-        if (req.user && req.user.uid && db) {
+        if (userRef) {
             try {
-                const userRef = db.collection('users').doc(req.user.uid);
-                const userDoc = await userRef.get();
-                if (userDoc.exists) {
-                    const userData = userDoc.data();
-                    if (!hasActiveProEntitlement(userData)) {
-                        const updatePayload = {
-                            freeProposalsUsed: admin.firestore.FieldValue.increment(1),
-                            lastExportAt: admin.firestore.FieldValue.serverTimestamp()
-                        };
-                        updatePayload[`freeProposalsUsedByDocType.${documentType}`] = admin.firestore.FieldValue.increment(1);
-                        await userRef.update(updatePayload);
-                        console.log(`📊 [Quota] Generation atomar erhöht für Free-User: ${req.user.uid} (Typ: ${documentType})`);
-                    }
-                }
+                const applied = await db.runTransaction(async transaction => {
+                    const snapshot = await transaction.get(userRef);
+                    if (!snapshot.exists) return null;
+                    const profile = snapshot.data();
+                    if (hasActiveProEntitlement(profile)) return true;
+                    if (usedFreeDocumentType(profile, documentType)) return false;
+                    transaction.update(userRef, {
+                        freeProposalsUsed: admin.firestore.FieldValue.increment(1),
+                        [`freeProposalsUsedByDocType.${documentType}`]: admin.firestore.FieldValue.increment(1)
+                    });
+                    return true;
+                });
+                if (applied === null) return quotaUnavailable();
+                if (!applied) return limitReached();
             } catch (err) {
-                console.warn('⚠️ [Quota Update Warning] Konnte Quota nach Generation nicht inkrementieren:', err.message);
+                console.warn('Dokumentkontingent konnte nicht gespeichert werden:', err.message);
+                return quotaUnavailable();
             }
         }
 
@@ -1542,10 +1548,9 @@ app.post('/api/track-export', verifyFirebaseAuth, requireAuth, async (req, res) 
                 const userData = userDoc.data();
                 if (!hasActiveProEntitlement(userData)) {
                     await userRef.update({
-                        freeProposalsUsed: admin.firestore.FieldValue.increment(1),
                         lastExportAt: admin.firestore.FieldValue.serverTimestamp()
                     });
-                    console.log(`📊 [Quota] Export atomar erhöht für Free-User: ${userId}`);
+                    console.log(`📊 [Export] Zeitstempel für Free-User gespeichert: ${userId}`);
                 }
             }
         }
